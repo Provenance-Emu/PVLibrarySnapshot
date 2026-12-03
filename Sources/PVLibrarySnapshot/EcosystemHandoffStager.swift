@@ -1,0 +1,191 @@
+// Copyright © 2026 Provenance Emu. All rights reserved.
+// Extracted from the Provenance/iFly ecosystem handoff transport.
+
+import Foundation
+
+/// File transport only. Hosts classify paths/roles and choose an entitled Ecosystem root.
+public enum EcosystemHandoffStager {
+    public enum StageError: Error, Equatable {
+        case noFiles
+        case unsafePath(String)
+        case invalidIdentifier(String)
+    }
+
+    /// Host-classified file below the transfer's `files/` directory. Roles are opaque.
+    public struct Entry: Equatable, Sendable {
+        public let source: URL
+        public let relativePath: String
+        public let role: String
+
+        public init(source: URL, relativePath: String, role: String) {
+            self.source = source
+            self.relativePath = relativePath
+            self.role = role
+        }
+    }
+
+    static let staleAfter: TimeInterval = 7 * 24 * 60 * 60
+    static let stagingStaleAfter: TimeInterval = 60 * 60
+    static let ownershipName = ".sender.json"
+
+    struct Ownership: Codable {
+        let sender: String
+        let id: String
+        let recipient: String
+    }
+
+    /// Publishes by a same-directory rename after every copy and manifest write succeeds.
+    /// Concurrent attempts use separate staging directories; a completed ID is never replaced.
+    /// Invalid inputs throw `StageError`; filesystem errors propagate unchanged.
+    public static func stage(
+        entries: [Entry], to peer: String, from sender: String, title: String,
+        system: String?, md5: String?, root: URL, id: String = UUID().uuidString,
+        now: Date = Date(), fileManager: FileManager = .default
+    ) throws -> EcosystemHandoffManifest {
+        guard !entries.isEmpty else { throw StageError.noFiles }
+        for identifier in [peer, sender, id] {
+            guard HandoffStorage.isIdentifier(identifier) else { throw StageError.invalidIdentifier(identifier) }
+        }
+        for entry in entries {
+            guard EcosystemHandoffInbox.isSafeRelativePath(entry.relativePath) else {
+                throw StageError.unsafePath(entry.relativePath)
+            }
+        }
+        let inbox = try HandoffStorage.inbox(root: root, scheme: peer, create: true, fileManager: fileManager)
+        let staging = inbox.appendingPathComponent(".\(id).\(UUID().uuidString).staging", isDirectory: true)
+        // Exclusive creation: no attempt may clean up a directory owned by another attempt.
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+        do {
+            let ownership = Ownership(sender: sender, id: id, recipient: peer.lowercased())
+            try JSONEncoder().encode(ownership).write(to: staging.appendingPathComponent(ownershipName), options: .atomic)
+            let files = staging.appendingPathComponent("files", isDirectory: true)
+            try fileManager.createDirectory(at: files, withIntermediateDirectories: false)
+            var manifestFiles: [EcosystemHandoffManifest.File] = []
+            for entry in entries {
+                // copyItem would otherwise preserve a symbolic link (or recursively copy a directory).
+                let sourceAttributes = try fileManager.attributesOfItem(atPath: entry.source.path)
+                guard sourceAttributes[.type] as? FileAttributeType == .typeRegular else {
+                    throw CocoaError(.fileReadInvalidFileName)
+                }
+                let destination = files.appendingPathComponent(entry.relativePath)
+                try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fileManager.copyItem(at: entry.source, to: destination)
+                let size = (try fileManager.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+                manifestFiles.append(.init(path: entry.relativePath, role: entry.role, size: size))
+            }
+            let manifest = EcosystemHandoffManifest(
+                version: 1, id: id, from: sender, to: peer.lowercased(), created: now,
+                kind: "game", title: title, system: system, md5: md5?.lowercased(), files: manifestFiles
+            )
+            try EcosystemHandoffManifest.encoder().encode(manifest)
+                .write(to: staging.appendingPathComponent("manifest.json"), options: .atomic)
+            try fileManager.moveItem(at: staging, to: inbox.appendingPathComponent(id, isDirectory: true))
+            return manifest
+        } catch {
+            try? fileManager.removeItem(at: staging)
+            throw error
+        }
+    }
+
+    /// Removes this sender's completed transfers after seven days and owned staging after one hour.
+    /// Legacy staging needs a matching manifest to establish ownership. Unowned, malformed,
+    /// mismatched and linked directories are left intact, including legacy staging without a manifest.
+    @discardableResult
+    public static func collectGarbage(
+        root: URL, sender: String, now: Date = Date(), fileManager: FileManager = .default
+    ) -> Int {
+        guard HandoffStorage.isIdentifier(sender),
+              let handoff = try? HandoffStorage.handoff(root: root, create: false, fileManager: fileManager),
+              let inboxes = try? fileManager.contentsOfDirectory(at: handoff, includingPropertiesForKeys: nil)
+        else { return 0 }
+        var removed = 0
+        for inbox in inboxes {
+            let peer = inbox.lastPathComponent
+            guard HandoffStorage.isIdentifier(peer), peer == peer.lowercased(),
+                  HandoffStorage.isType(inbox, .typeDirectory, fileManager: fileManager),
+                  let items = try? fileManager.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)
+            else { continue }
+            for item in items {
+                guard HandoffStorage.isType(item, .typeDirectory, fileManager: fileManager) else { continue }
+                let name = item.lastPathComponent
+                let manifest = HandoffStorage.manifest(in: item, fileManager: fileManager)
+                if name.hasPrefix("."), name.hasSuffix(".staging") {
+                    let attributes = try? fileManager.attributesOfItem(atPath: item.path)
+                    guard let modified = attributes?[.modificationDate] as? Date,
+                          now.timeIntervalSince(modified) > stagingStaleAfter else { continue }
+                    let ownerURL = item.appendingPathComponent(ownershipName)
+                    if fileManager.fileExists(atPath: ownerURL.path) {
+                        guard HandoffStorage.isType(ownerURL, .typeRegular, fileManager: fileManager),
+                              let data = try? Data(contentsOf: ownerURL),
+                              let owner = try? JSONDecoder().decode(Ownership.self, from: data),
+                              owner.sender == sender, owner.recipient == peer,
+                              HandoffStorage.isIdentifier(owner.id),
+                              name.hasPrefix(".\(owner.id)."),
+                              ((try? fileManager.attributesOfItem(atPath: item.appendingPathComponent("manifest.json").path)) == nil
+                                || manifest.map({ $0.from == sender && $0.id == owner.id && $0.to.lowercased() == peer }) == true)
+                        else { continue }
+                    } else {
+                        guard let manifest, manifest.from == sender, manifest.to.lowercased() == peer,
+                              HandoffStorage.isIdentifier(manifest.id), name == ".\(manifest.id).staging"
+                        else { continue }
+                    }
+                } else {
+                    guard let manifest, HandoffStorage.isIdentifier(name), manifest.id == name,
+                          manifest.from == sender, manifest.to.lowercased() == peer,
+                          now.timeIntervalSince(manifest.created) > staleAfter else { continue }
+                    let ownerURL = item.appendingPathComponent(ownershipName)
+                    if (try? fileManager.attributesOfItem(atPath: ownerURL.path)) != nil {
+                        guard HandoffStorage.isType(ownerURL, .typeRegular, fileManager: fileManager),
+                              let data = try? Data(contentsOf: ownerURL),
+                              let owner = try? JSONDecoder().decode(Ownership.self, from: data),
+                              owner.sender == sender, owner.id == manifest.id, owner.recipient == peer else { continue }
+                    }
+                }
+                if (try? fileManager.removeItem(at: item)) != nil { removed += 1 }
+            }
+        }
+        return removed
+    }
+}
+
+/// Internal filesystem boundary. Root is host-owned; transport children must be real directories.
+enum HandoffStorage {
+    static func isIdentifier(_ value: String) -> Bool {
+        EcosystemHandoffInbox.isSafeRelativePath(value) && !value.contains("/")
+    }
+
+    static func isType(_ url: URL, _ type: FileAttributeType, fileManager: FileManager) -> Bool {
+        (try? fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == type
+    }
+
+    static func handoff(root: URL, create: Bool, fileManager: FileManager) throws -> URL {
+        // Resolve the trusted root (e.g. /tmp vs /private/tmp), never an untrusted child.
+        let root = root.resolvingSymlinksInPath()
+        if create { try fileManager.createDirectory(at: root, withIntermediateDirectories: true) }
+        guard isType(root, .typeDirectory, fileManager: fileManager) else { throw CocoaError(.fileReadNoSuchFile) }
+        return try directory(root.appendingPathComponent("Handoff"), create: create, fileManager: fileManager)
+    }
+
+    static func inbox(root: URL, scheme: String, create: Bool, fileManager: FileManager) throws -> URL {
+        guard isIdentifier(scheme) else { throw EcosystemHandoffStager.StageError.invalidIdentifier(scheme) }
+        let parent = try handoff(root: root, create: create, fileManager: fileManager)
+        return try directory(parent.appendingPathComponent(scheme.lowercased()), create: create, fileManager: fileManager)
+    }
+
+    private static func directory(_ url: URL, create: Bool, fileManager: FileManager) throws -> URL {
+        if create, (try? fileManager.attributesOfItem(atPath: url.path)) == nil {
+            do { try fileManager.createDirectory(at: url, withIntermediateDirectories: false) } catch {
+                // Another sender may have created this shared parent concurrently.
+                guard isType(url, .typeDirectory, fileManager: fileManager) else { throw error }
+            }
+        }
+        guard isType(url, .typeDirectory, fileManager: fileManager) else { throw CocoaError(.fileReadInvalidFileName) }
+        return url
+    }
+
+    static func manifest(in directory: URL, fileManager: FileManager) -> EcosystemHandoffManifest? {
+        let url = directory.appendingPathComponent("manifest.json")
+        guard isType(url, .typeRegular, fileManager: fileManager), let data = try? Data(contentsOf: url) else { return nil }
+        return try? EcosystemHandoffManifest.decoder().decode(EcosystemHandoffManifest.self, from: data)
+    }
+}

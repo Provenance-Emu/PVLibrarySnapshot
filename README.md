@@ -49,3 +49,84 @@ packages again.
 To release, run **Release XCFramework** from the Actions tab with the new version. Do not
 push version tags by hand: such a tag has no binary and builds from source.
 [How releases work](https://github.com/Provenance-Emu/.github/blob/main/docs/xcframework-releases.md).
+
+## Ecosystem handoff transport
+
+`EcosystemHandoffStager` and `EcosystemHandoffInbox` share the Foundation-only
+transport extracted from Provenance/iFly. The equivalent iCube transport was
+compared for compatibility; iCube's role classification and placement/retry
+implementation remain in that host.
+
+The host supplies its existing `<group container>/Ecosystem` URL as `root` and
+classifies each `EcosystemHandoffStager.Entry(source:relativePath:role:)` before
+calling:
+
+```swift
+let manifest = try EcosystemHandoffStager.stage(
+    entries: entries, to: peer, from: ownScheme, title: title,
+    system: system, md5: md5, root: root
+)
+let pending = EcosystemHandoffInbox.pending(root: root, own: ownScheme)
+EcosystemHandoffStager.collectGarbage(root: root, sender: ownScheme)
+```
+
+`stage` also accepts `id` (default UUID), `now` (default current date) and
+`fileManager` (default `.default`). Garbage collection accepts `now` and
+`fileManager`; discovery accepts `fileManager`. Public `Pending(directory:manifest:)`
+lets hosts retain their existing placement APIs. `isSafeRelativePath(_:)` is the
+same lexical check used by both apps: no absolute, empty, hidden, dot, traversal,
+backslash or NUL path components. It does **not** replace the host's checks for
+symlinks while reading or placing files.
+
+The hosts retain layout/deduplication, file roles, sender/recipient capability and
+system acceptance, placement, collision handling, retries, routing, UIKit and
+App Group entitlement/root selection. Unknown systems and roles pass through;
+only v1 `game` manifests addressed to the host are discovered.
+
+### Compatibility and intentional safety changes
+
+- The v1 manifest keys, ISO-8601 date encoding, lowercased recipient/MD5,
+  `Handoff/<recipient>/<id>/manifest.json` and `files/<relative path>` are unchanged.
+  Source files remain in place. Entries are copied in host-specified order.
+- Each attempt writes to its own `.<id>.<UUID>.staging` directory. Only a final
+  same-directory rename publishes the complete transfer. Concurrent same-ID
+  attempts cannot share intermediate files or remove each other's staging.
+  A completed transfer with that ID is preserved and the losing send throws.
+- A private `.sender.json` ownership sidecar is written before payload copies
+  and remains in the completed directory. It is outside the wire manifest and
+  ignored by legacy receivers. No transfer is discoverable until publication.
+- Completed transfers expire after **seven days**, based on `manifest.created`,
+  and staging after **one hour**, based on directory modification time. The
+  comparison remains strictly greater than the threshold. Sender comparison
+  remains exact; recipient comparison remains case-insensitive.
+- Legacy `.<id>.staging` directories are collected after one hour **only when**
+  their manifest proves the sender, ID and recipient. Legacy staging without
+  a readable manifest has no provable owner and is deliberately retained.
+  This replaces the old behavior that deleted any sender's old staging.
+- Garbage collection skips inconsistent ownership/manifest identities and
+  linked directories. Discovery skips directory/manifest ID mismatches and
+  symbolic links to transfer directories or manifests. Transport-created
+  children of the trusted root must be actual directories; source payloads
+  must be regular files. Unsafe identifiers and relative paths are rejected
+  before creating a staging directory. The trusted host root is canonicalized
+  (for example, `/tmp` becomes `/private/tmp` on macOS).
+
+The App Group is a cooperative app boundary. Hosts must serialize their own
+placement/retry operations; this API provides no interprocess read/delete lease
+and does not protect against a hostile process swapping directories mid-operation.
+
+### Host error mapping
+
+`StageError.noFiles` is retained for an empty classified entry list.
+`StageError.unsafePath(String)` and `.invalidIdentifier(String)` identify invalid
+host inputs. Copy, directory, manifest-write and publication errors propagate
+as filesystem errors. A failure after exclusive staging-directory creation
+removes only that attempt's directory; it never removes an existing completed
+transfer or another attempt. Hosts with an existing local `StageError` can
+preguard empty entries or translate `.noFiles` in their thin adapter. Cleanup
+and discovery continue to return a count/list rather than throwing.
+
+`EcosystemHandoffTransportTests` cover disk/wire compatibility, path escape,
+unknown wire data, sender/age/identity GC, legacy ownership, symlink boundaries,
+failed directory/copy/manifest/rename cleanup, completed-folder collision and
+paused concurrent same-ID publication.
