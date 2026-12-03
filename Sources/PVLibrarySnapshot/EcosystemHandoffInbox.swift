@@ -1,5 +1,5 @@
 // Copyright © 2026 Provenance Emu. All rights reserved.
-// Extracted from the Provenance/iFly ecosystem handoff transport.
+// Extracted from public Provenance PVLibrary ecosystem handoff transport.
 
 import Foundation
 
@@ -23,13 +23,18 @@ public enum EcosystemHandoffInbox {
         else { return [] }
         return items.compactMap { item -> Pending? in
             let name = item.lastPathComponent
-            guard HandoffStorage.isIdentifier(name), HandoffStorage.isType(item, .typeDirectory, fileManager: fileManager),
-                  let manifest = HandoffStorage.manifest(in: item, fileManager: fileManager),
-                  manifest.id == name, manifest.version == 1, manifest.kind == "game",
-                  manifest.to.lowercased() == own.lowercased() else { return nil }
+            guard HandoffStorage.isIdentifier(name), HandoffStorage.isType(
+                      item,
+                      .typeDirectory,
+                      fileManager: fileManager),
+                let manifest = HandoffStorage.manifest(in: item, fileManager: fileManager),
+                manifest.id == name, manifest.version == 1, manifest.kind == "game",
+                manifest.to.lowercased() == own.lowercased() else { return nil }
             return Pending(directory: item, manifest: manifest)
         }.sorted {
-            if $0.manifest.created == $1.manifest.created { return $0.manifest.id < $1.manifest.id }
+            if $0.manifest.created == $1.manifest.created {
+                return $0.manifest.id < $1.manifest.id
+            }
             return $0.manifest.created < $1.manifest.created
         }
     }

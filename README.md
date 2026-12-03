@@ -53,7 +53,9 @@ push version tags by hand: such a tag has no binary and builds from source.
 ## Ecosystem handoff transport
 
 `EcosystemHandoffStager` and `EcosystemHandoffInbox` share the Foundation-only
-transport extracted from Provenance/iFly. The equivalent iCube transport was
+transport extracted from public Provenance `PVLibrary` sources
+(`Importer/Services/EcosystemIntegration/EcosystemHandoffStager.swift` and
+`EcosystemHandoffInbox.swift`). iFly was compared for compatibility. The equivalent iCube transport was
 compared for compatibility; iCube's role classification and placement/retry
 implementation remain in that host.
 
@@ -93,13 +95,16 @@ only v1 `game` manifests addressed to the host are discovered.
   attempts cannot share intermediate files or remove each other's staging.
   A completed transfer with that ID is preserved and the losing send throws.
 - A private `.sender.json` ownership sidecar is written before payload copies
-  and remains in the completed directory. It is outside the wire manifest and
-  ignored by legacy receivers. No transfer is discoverable until publication.
+  and removed after the full manifest is atomically written, before publication.
+  The published file list, including hidden entries, is unchanged. A valid
+  matching manifest proves ownership during the interval before rename.
+  No transfer is discoverable until publication.
 - Completed transfers expire after **seven days**, based on `manifest.created`,
   and staging after **one hour**, based on directory modification time. The
   comparison remains strictly greater than the threshold. Sender comparison
   remains exact; recipient comparison remains case-insensitive.
-- Legacy `.<id>.staging` directories are collected after one hour **only when**
+- Legacy `.<id>.staging` and new `.<id>.<UUID>.staging` directories without a
+  sidecar are collected after one hour **only when**
   their manifest proves the sender, ID and recipient. Legacy staging without
   a readable manifest has no provable owner and is deliberately retained.
   This replaces the old behavior that deleted any sender's old staging.
@@ -128,5 +133,5 @@ and discovery continue to return a count/list rather than throwing.
 
 `EcosystemHandoffTransportTests` cover disk/wire compatibility, path escape,
 unknown wire data, sender/age/identity GC, legacy ownership, symlink boundaries,
-failed directory/copy/manifest/rename cleanup, completed-folder collision and
+failed directory/copy/manifest/marker-removal/rename cleanup, completed-folder collision and
 paused concurrent same-ID publication.
