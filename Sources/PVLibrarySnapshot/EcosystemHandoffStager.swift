@@ -57,29 +57,18 @@ public enum EcosystemHandoffStager {
         let staging = inbox.appendingPathComponent(".\(id).\(UUID().uuidString).staging", isDirectory: true)
         // Exclusive creation: no attempt may clean up a directory owned by another attempt.
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+        let directoryLock = try HandoffDirectoryLock(staging, newlyCreated: true)
+        defer { directoryLock.close() }
         do {
+            try directoryLock.acquire(nonBlocking: false)
+            guard directoryLock.matches(staging) else { throw CocoaError(.fileNoSuchFile) }
             let ownership = Ownership(sender: sender, id: id, recipient: peer.lowercased())
             try JSONEncoder().encode(ownership).write(
                 to: staging.appendingPathComponent(ownershipName),
                 options: .atomic)
             let files = staging.appendingPathComponent("files", isDirectory: true)
             try fileManager.createDirectory(at: files, withIntermediateDirectories: false)
-            var manifestFiles: [EcosystemHandoffManifest.File] = []
-            for entry in entries {
-                // copyItem would otherwise preserve a symbolic link (or recursively copy a directory).
-                let sourceAttributes = try fileManager.attributesOfItem(atPath: entry.source.path)
-                guard sourceAttributes[.type] as? FileAttributeType == .typeRegular else {
-                    throw CocoaError(.fileReadInvalidFileName)
-                }
-                let destination = files.appendingPathComponent(entry.relativePath)
-                try fileManager.createDirectory(
-                    at: destination.deletingLastPathComponent(),
-                    withIntermediateDirectories: true)
-                try fileManager.copyItem(at: entry.source, to: destination)
-                let size = try (fileManager.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?
-                    .int64Value ?? 0
-                manifestFiles.append(.init(path: entry.relativePath, role: entry.role, size: size))
-            }
+            let manifestFiles = try copy(entries, into: files, fileManager: fileManager)
             let manifest = EcosystemHandoffManifest(
                 version: 1, id: id, from: sender, to: peer.lowercased(), created: now,
                 kind: "game", title: title, system: system, md5: md5?.lowercased(), files: manifestFiles)
@@ -91,7 +80,9 @@ public enum EcosystemHandoffStager {
             try fileManager.moveItem(at: staging, to: inbox.appendingPathComponent(id, isDirectory: true))
             return manifest
         } catch {
-            try? fileManager.removeItem(at: staging)
+            if directoryLock.matches(staging) {
+                try? fileManager.removeItem(at: staging)
+            }
             throw error
         }
     }
@@ -101,6 +92,7 @@ public enum EcosystemHandoffStager {
     /// Removes this sender's completed transfers after seven days and owned staging after one hour.
     /// Legacy staging needs a matching manifest to establish ownership. Unowned, malformed,
     /// mismatched and linked directories are left intact, including legacy staging without a manifest.
+    /// A nonblocking directory lock skips active transfers regardless of their age.
     @discardableResult
     public static func collectGarbage(
         root: URL, sender: String, now: Date = Date(), fileManager: FileManager = .default)
@@ -116,19 +108,47 @@ public enum EcosystemHandoffStager {
                   HandoffStorage.isType(inbox, .typeDirectory, fileManager: fileManager),
                   let items = try? fileManager.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)
             else { continue }
-            for item in items {
-                guard HandoffStorage.isType(item, .typeDirectory, fileManager: fileManager), isGarbage(
-                    item,
-                    peer: peer,
-                    sender: sender,
-                    now: now,
-                    fileManager: fileManager) else { continue }
-                if (try? fileManager.removeItem(at: item)) != nil {
-                    removed += 1
-                }
+            for item in items where collect(item, peer: peer, sender: sender, now: now, fileManager: fileManager) {
+                removed += 1
             }
         }
         return removed
+    }
+
+    private static func copy(
+        _ entries: [Entry], into files: URL, fileManager: FileManager) throws
+        -> [EcosystemHandoffManifest.File] {
+        var manifestFiles: [EcosystemHandoffManifest.File] = []
+        for entry in entries {
+            // copyItem would otherwise preserve a symbolic link (or recursively copy a directory).
+            let sourceAttributes = try fileManager.attributesOfItem(atPath: entry.source.path)
+            guard sourceAttributes[.type] as? FileAttributeType == .typeRegular else {
+                throw CocoaError(.fileReadInvalidFileName)
+            }
+            let destination = files.appendingPathComponent(entry.relativePath)
+            try fileManager.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try fileManager.copyItem(at: entry.source, to: destination)
+            let size = try (fileManager.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?
+                .int64Value ?? 0
+            manifestFiles.append(.init(path: entry.relativePath, role: entry.role, size: size))
+        }
+        return manifestFiles
+    }
+
+    private static func collect(
+        _ item: URL, peer: String, sender: String, now: Date, fileManager: FileManager)
+        -> Bool {
+        // A stale mtime does not establish abandonment: a large payload can take hours to copy.
+        // Acquire before reading eligibility, then recheck the locked inode immediately before removal.
+        guard let directoryLock = try? HandoffDirectoryLock(item) else { return false }
+        defer { directoryLock.close() }
+        guard (try? directoryLock.acquire(nonBlocking: true)) != nil,
+              directoryLock.matches(item),
+              isGarbage(item, peer: peer, sender: sender, now: now, fileManager: fileManager),
+              directoryLock.matches(item) else { return false }
+        return (try? fileManager.removeItem(at: item)) != nil
     }
 
     private static func isGarbage(

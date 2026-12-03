@@ -116,9 +116,31 @@ only v1 `game` manifests addressed to the host are discovered.
   before creating a staging directory. The trusted host root is canonicalized
   (for example, `/tmp` becomes `/private/tmp` on macOS).
 
+Each new staging attempt holds an exclusive advisory `flock` on its directory
+file descriptor from before ownership/payload writes through final rename and
+failure cleanup. The descriptor is opened with `O_DIRECTORY`, `O_NOFOLLOW` and
+`O_CLOEXEC`; it does not create a lock file or alter the published tree. Garbage
+collection tries the same lock nonblocking before checking sender/age eligibility,
+then compares the locked descriptor's device/inode with `lstat` of the pathname
+again immediately before removal. An active copy remains protected even when its
+directory mtime exceeds one hour, including the marker-free publication interval
+and an already renamed directory with an old manifest. Open/locking errors fail
+closed. If opening our newly created staging directory fails before ownership
+exists, cleanup uses only nonrecursive `rmdir`: populated directories, symlinks
+and other attempts are not recursively removed.
+
+The kernel releases the lock on descriptor close or process exit, making stale
+abandoned owned attempts reclaimable. Owned legacy staging remains eligible, but
+an older sender which does not participate in the advisory protocol cannot gain
+active-copy protection retroactively. Darwin and Linux tests re-execute a selected
+XCTest case as a separate lock peer, with no runtime compiler or interpreter.
+They cover a stale paused copy, the interval before/after rename, normal/abrupt
+peer exit, directory substitution and nonrecursive open-failure cleanup.
+
 The App Group is a cooperative app boundary. Hosts must serialize their own
-placement/retry operations; this API provides no interprocess read/delete lease
-and does not protect against a hostile process swapping directories mid-operation.
+placement/retry operations. Advisory locks coordinate new senders and garbage
+collectors; receivers retain their own policy, and the transport does not defend
+against a hostile process ignoring locks and swapping paths after the final check.
 
 ### Host error mapping
 
