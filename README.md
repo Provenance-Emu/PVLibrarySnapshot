@@ -8,7 +8,7 @@ read by its extensions: widgets, Top Shelf, Quick Look, Spotlight and thumbnails
 - `ExtensionTelemetry` signposts and the MetricKit `ExtensionMetricsReport`;
 - `PreviewFormatting` helpers.
 
-It's shared by iCube and Provenance.
+Provenance, iCube and iFly share this package. The Foundation-only `GameTagText` helper formats tap-to-play metadata and fits whole characters into the space left after the launch URI. Apps own URL routing and NFC sessions.
 
 ```swift
 .package(url: "https://github.com/Provenance-Emu/PVLibrarySnapshot.git", .upToNextMajor(from: "1.0.0"))
